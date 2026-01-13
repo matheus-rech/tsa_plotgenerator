@@ -1,0 +1,513 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>TSA Plot Generator</title>
+  <script src="https://unpkg.com/react@18/umd/react.development.js" crossorigin></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js" crossorigin></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; }
+    .code-output { font-family: 'Monaco', 'Menlo', monospace; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const { useState, useMemo } = React;
+
+    // ============================================================================
+    // STATISTICAL FUNCTIONS
+    // ============================================================================
+
+    function normalCDF(z) {
+      const a1 = 0.254829592, a2 = -0.284496736, a3 = 1.421413741;
+      const a4 = -1.453152027, a5 = 1.061405429, p = 0.3275911;
+      const sign = z < 0 ? -1 : 1;
+      const x = Math.abs(z) / Math.sqrt(2);
+      const t = 1.0 / (1.0 + p * x);
+      const y = 1.0 - (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1) * t * Math.exp(-x * x);
+      return 0.5 * (1.0 + sign * y);
+    }
+
+    function normalInverseCDF(p) {
+      if (p <= 0) return -Infinity;
+      if (p >= 1) return Infinity;
+      if (p === 0.5) return 0;
+      const c = [2.515517, 0.802853, 0.010328];
+      const d = [1.432788, 0.189269, 0.001308];
+      const sign = p < 0.5 ? -1 : 1;
+      const q = p < 0.5 ? p : 1 - p;
+      const t = Math.sqrt(-2 * Math.log(q));
+      const numerator = c[0] + c[1] * t + c[2] * t * t;
+      const denominator = 1 + d[0] * t + d[1] * t * t + d[2] * t * t * t;
+      return sign * (t - numerator / denominator);
+    }
+
+    function getZAlpha(alpha, twoSided) {
+      const effectiveAlpha = twoSided ? alpha / 2 : alpha;
+      return normalInverseCDF(1 - effectiveAlpha);
+    }
+
+    function getZBeta(beta) {
+      return normalInverseCDF(1 - beta);
+    }
+
+    // ============================================================================
+    // BOUNDARY CALCULATIONS
+    // ============================================================================
+
+    function obrienFlemingBoundary(t, zAlpha) {
+      if (t <= 0) return Infinity;
+      return zAlpha / Math.sqrt(t);
+    }
+
+    function pocockBoundary(t, zAlpha, numLooks = 5) {
+      const pocockMultiplier = 1.0 + 0.2 * Math.log(numLooks);
+      return zAlpha * pocockMultiplier;
+    }
+
+    function haybittlePetoBoundary(t, zAlpha) {
+      if (t < 0.99) return 3.0;
+      return zAlpha;
+    }
+
+    function generateBoundary(ris, alpha, twoSided, boundaryType, numPoints = 50) {
+      const zAlpha = getZAlpha(alpha, twoSided);
+      const upper = [], lower = [];
+
+      for (let i = 0; i < numPoints; i++) {
+        const t = 0.01 + 0.99 * (i / (numPoints - 1));
+        const n = Math.round(t * ris);
+        let z;
+        switch (boundaryType) {
+          case 'OBrien-Fleming': z = obrienFlemingBoundary(t, zAlpha); break;
+          case 'Pocock': z = pocockBoundary(t, zAlpha); break;
+          case 'Haybittle-Peto': z = haybittlePetoBoundary(t, zAlpha); break;
+        }
+        upper.push({ t, n, z });
+        lower.push({ t, n, z: -z });
+      }
+      return { upper, lower };
+    }
+
+    // ============================================================================
+    // RIS CALCULATIONS
+    // ============================================================================
+
+    function calculateRIS(params) {
+      const zAlpha = getZAlpha(params.alpha, params.analysisType === 'two-sided');
+      const zBeta = getZBeta(params.beta);
+      const p2 = params.controlEventRate;
+      const p1 = p2 * (1 - params.rrr);
+      const numerator = 2 * Math.pow(zAlpha + zBeta, 2) * (p1 * (1 - p1) + p2 * (1 - p2));
+      const denominator = Math.pow(p1 - p2, 2);
+      return Math.ceil(numerator / denominator);
+    }
+
+    function calculateHARIS(ris, heterogeneityValue) {
+      if (heterogeneityValue <= 0) return ris;
+      if (heterogeneityValue >= 100) return ris * 10;
+      const d2 = heterogeneityValue / 100;
+      return Math.ceil(ris / (1 - d2));
+    }
+
+    function calculateTSA(params) {
+      const zAlpha = getZAlpha(params.alpha, params.analysisType === 'two-sided');
+      const zBeta = getZBeta(params.beta);
+      const ris = calculateRIS(params);
+      const risAdjusted = params.heterogeneityCorrection !== 'none'
+        ? calculateHARIS(ris, params.heterogeneityValue) : ris;
+      const boundaries = generateBoundary(risAdjusted, params.alpha,
+        params.analysisType === 'two-sided', params.boundaryType);
+      const conventionalZ = params.analysisType === 'two-sided' ? 1.96 : 1.645;
+      return { ris, risAdjusted, zAlpha, zBeta, upperBoundary: boundaries.upper,
+        lowerBoundary: boundaries.lower, conventionalZ };
+    }
+
+    // ============================================================================
+    // SVG PLOT COMPONENT
+    // ============================================================================
+
+    function TSAPlotSVG({ params, results, trials }) {
+      const width = 600, height = 450;
+      const margin = { top: 60, right: 80, bottom: 60, left: 70 };
+      const plotWidth = width - margin.left - margin.right;
+      const plotHeight = height - margin.top - margin.bottom;
+
+      const xMax = Math.max(...trials.map(t => t.patients), results.risAdjusted) * 1.1;
+      const yMin = -8, yMax = 8;
+
+      const toX = (n) => margin.left + (n / xMax) * plotWidth;
+      const toY = (z) => margin.top + ((yMax - z) / (yMax - yMin)) * plotHeight;
+
+      // Sample boundary points for display
+      const boundaryPoints = results.upperBoundary.filter((_, i) => i % 3 === 0);
+
+      // Generate path for boundary curve
+      const upperPath = boundaryPoints.map((p, i) =>
+        `${i === 0 ? 'M' : 'L'} ${toX(p.n)} ${toY(p.z)}`).join(' ');
+      const lowerPath = boundaryPoints.map((p, i) =>
+        `${i === 0 ? 'M' : 'L'} ${toX(p.n)} ${toY(-p.z)}`).join(' ');
+
+      // Generate path for Z-curve
+      const zCurvePath = trials.map((t, i) =>
+        `${i === 0 ? 'M' : 'L'} ${toX(t.patients)} ${toY(t.zScore)}`).join(' ');
+
+      return (
+        <svg width={width} height={height} className="bg-white border rounded-lg">
+          {/* Title */}
+          <text x={width/2} y={25} textAnchor="middle" className="font-bold text-sm">{params.title}</text>
+          <text x={width/2} y={42} textAnchor="middle" className="text-xs fill-gray-500">
+            {params.boundaryType} boundaries, α={params.alpha}, Power={(1-params.beta)*100}%
+          </text>
+
+          {/* Grid */}
+          {[-6, -4, -2, 0, 2, 4, 6].map(z => (
+            <line key={z} x1={margin.left} y1={toY(z)} x2={width-margin.right} y2={toY(z)}
+              stroke="#e5e7eb" strokeWidth="1" />
+          ))}
+
+          {/* Y-axis */}
+          <line x1={margin.left} y1={margin.top} x2={margin.left} y2={height-margin.bottom}
+            stroke="black" strokeWidth="1.5" />
+          {[-6, -4, -2, 0, 2, 4, 6].map(z => (
+            <g key={z}>
+              <line x1={margin.left-5} y1={toY(z)} x2={margin.left} y2={toY(z)} stroke="black" />
+              <text x={margin.left-10} y={toY(z)+4} textAnchor="end" className="text-xs">{z}</text>
+            </g>
+          ))}
+          <text x={20} y={height/2} textAnchor="middle" transform={`rotate(-90, 20, ${height/2})`}
+            className="text-xs">Cumulative Z-Score</text>
+
+          {/* X-axis */}
+          <line x1={margin.left} y1={toY(0)} x2={width-margin.right} y2={toY(0)}
+            stroke="black" strokeWidth="1.5" />
+          <text x={width/2} y={height-15} textAnchor="middle" className="text-xs">Number of patients</text>
+
+          {/* Conventional boundaries (dashed) */}
+          <line x1={margin.left} y1={toY(results.conventionalZ)} x2={width-margin.right}
+            y2={toY(results.conventionalZ)} stroke="gray" strokeDasharray="5,5" />
+          <line x1={margin.left} y1={toY(-results.conventionalZ)} x2={width-margin.right}
+            y2={toY(-results.conventionalZ)} stroke="gray" strokeDasharray="5,5" />
+          <text x={width-margin.right+5} y={toY(results.conventionalZ)+4} className="text-xs fill-gray-500">
+            Z=±{results.conventionalZ.toFixed(2)}
+          </text>
+
+          {/* RIS line */}
+          <line x1={toX(results.risAdjusted)} y1={margin.top} x2={toX(results.risAdjusted)}
+            y2={height-margin.bottom} stroke="red" strokeWidth="2" />
+          <text x={toX(results.risAdjusted)+5} y={margin.top+15} className="text-xs fill-red-600 font-bold">
+            RIS={results.risAdjusted}
+          </text>
+
+          {/* TSA Boundaries */}
+          <path d={upperPath} fill="none" stroke="red" strokeWidth="1.5" />
+          <path d={lowerPath} fill="none" stroke="red" strokeWidth="1.5" />
+          {boundaryPoints.map((p, i) => (
+            <g key={`boundary-${i}`}>
+              <polygon points={`${toX(p.n)},${toY(p.z)-4} ${toX(p.n)+4},${toY(p.z)} ${toX(p.n)},${toY(p.z)+4} ${toX(p.n)-4},${toY(p.z)}`}
+                fill="red" />
+              <polygon points={`${toX(p.n)},${toY(-p.z)-4} ${toX(p.n)+4},${toY(-p.z)} ${toX(p.n)},${toY(-p.z)+4} ${toX(p.n)-4},${toY(-p.z)}`}
+                fill="red" />
+            </g>
+          ))}
+
+          {/* Z-curve */}
+          <path d={zCurvePath} fill="none" stroke="blue" strokeWidth="2" />
+          {trials.map((t, i) => (
+            <rect key={`trial-${i}`} x={toX(t.patients)-4} y={toY(t.zScore)-4}
+              width="8" height="8" fill="blue" />
+          ))}
+
+          {/* Legend */}
+          <g transform={`translate(${margin.left}, ${height-35})`}>
+            <polygon points="0,-4 4,0 0,4 -4,0" fill="red" />
+            <text x="10" y="4" className="text-xs">{params.boundaryType}</text>
+            <rect x="100" y="-4" width="8" height="8" fill="blue" />
+            <text x="115" y="4" className="text-xs">Z-curve</text>
+            <line x1="200" y1="0" x2="220" y2="0" stroke="gray" strokeDasharray="5,5" />
+            <text x="230" y="4" className="text-xs fill-gray-500">Conventional</text>
+          </g>
+        </svg>
+      );
+    }
+
+    // ============================================================================
+    // MAIN COMPONENT
+    // ============================================================================
+
+    const BOUNDARY_TYPES = [
+      { value: 'OBrien-Fleming', label: "O'Brien-Fleming", desc: 'Wide early, narrow late (recommended)' },
+      { value: 'Pocock', label: 'Pocock', desc: 'Constant at all information fractions' },
+      { value: 'Haybittle-Peto', label: 'Haybittle-Peto', desc: 'Very conservative (Z=3) until final' }
+    ];
+
+    function TSAPlotGenerator() {
+      const [params, setParams] = useState({
+        title: 'TSA RRR 20% D2 adjusted - Two-sided graph',
+        analysisType: 'two-sided',
+        alpha: 0.05,
+        beta: 0.20,
+        rrr: 0.20,
+        controlEventRate: 0.15,
+        heterogeneityCorrection: 'D2',
+        heterogeneityValue: 50,
+        boundaryType: 'OBrien-Fleming'
+      });
+
+      const [trials, setTrials] = useState([
+        { patients: 0, zScore: -0.5, name: 'Baseline' },
+        { patients: 40, zScore: -0.5, name: 'Trial 1' },
+        { patients: 100, zScore: -2.5, name: 'Trial 2' },
+        { patients: 200, zScore: -2.6, name: 'Trial 3' },
+        { patients: 300, zScore: -2.7, name: 'Trial 4' },
+        { patients: 400, zScore: -2.7, name: 'Trial 5' },
+        { patients: 500, zScore: -4.0, name: 'Trial 6' },
+        { patients: 580, zScore: -5.0, name: 'Trial 7' }
+      ]);
+
+      const [activeTab, setActiveTab] = useState('plot');
+      const results = useMemo(() => calculateTSA(params), [params]);
+
+      const updateParam = (key, value) => setParams(prev => ({ ...prev, [key]: value }));
+
+      const updateTrial = (index, field, value) => {
+        setTrials(prev => prev.map((t, i) =>
+          i === index ? { ...t, [field]: field === 'name' ? value : parseFloat(value) } : t
+        ));
+      };
+
+      const addTrial = () => {
+        const last = trials[trials.length - 1];
+        setTrials([...trials, {
+          patients: last.patients + 100,
+          zScore: last.zScore,
+          name: `Trial ${trials.length}`
+        }]);
+      };
+
+      const removeTrial = (index) => {
+        if (trials.length > 2) setTrials(trials.filter((_, i) => i !== index));
+      };
+
+      return (
+        <div className="min-h-screen bg-gray-100 p-4">
+          <div className="max-w-7xl mx-auto">
+            {/* Header */}
+            <div className="bg-gradient-to-r from-indigo-600 to-purple-700 text-white p-6 rounded-t-xl">
+              <h1 className="text-2xl font-bold">TSA Plot Generator</h1>
+              <p className="text-indigo-100">Trial Sequential Analysis with Multiple Boundary Types</p>
+            </div>
+
+            <div className="bg-white rounded-b-xl shadow-lg">
+              {/* Tabs */}
+              <div className="border-b flex">
+                {['plot', 'data', 'compare'].map(tab => (
+                  <button key={tab} onClick={() => setActiveTab(tab)}
+                    className={`px-6 py-3 font-medium ${activeTab === tab
+                      ? 'border-b-2 border-indigo-600 text-indigo-600'
+                      : 'text-gray-500 hover:text-gray-700'}`}>
+                    {tab === 'plot' ? '📊 Plot' : tab === 'data' ? '📋 Trial Data' : '⚖️ Compare'}
+                  </button>
+                ))}
+              </div>
+
+              <div className="p-6">
+                {activeTab === 'plot' && (
+                  <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+                    {/* Parameters */}
+                    <div className="space-y-4">
+                      <h3 className="font-semibold border-b pb-2">Parameters</h3>
+
+                      <div>
+                        <label className="block text-sm font-medium text-gray-700 mb-1">Title</label>
+                        <input type="text" value={params.title}
+                          onChange={e => updateParam('title', e.target.value)}
+                          className="w-full px-3 py-2 border rounded-lg" />
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-sm font-medium text-gray-700 mb-1">Alpha (α)</label>
+                          <input type="number" value={params.alpha} step="0.01" min="0.01" max="0.10"
+                            onChange={e => updateParam('alpha', parseFloat(e.target.value))}
+                            className="w-full px-3 py-2 border rounded-lg" />
+                        </div>
+                        <div>
+                          <label className="block text-sm font-medium text-gray-700 mb-1">Beta (β)</label>
+                          <input type="number" value={params.beta} step="0.05" min="0.05" max="0.30"
+                            onChange={e => updateParam('beta', parseFloat(e.target.value))}
+                            className="w-full px-3 py-2 border rounded-lg" />
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-sm font-medium text-gray-700 mb-1">RRR (%)</label>
+                          <input type="number" value={params.rrr * 100} step="5" min="5" max="50"
+                            onChange={e => updateParam('rrr', parseFloat(e.target.value) / 100)}
+                            className="w-full px-3 py-2 border rounded-lg" />
+                        </div>
+                        <div>
+                          <label className="block text-sm font-medium text-gray-700 mb-1">Control Rate (%)</label>
+                          <input type="number" value={params.controlEventRate * 100} step="5" min="5" max="50"
+                            onChange={e => updateParam('controlEventRate', parseFloat(e.target.value) / 100)}
+                            className="w-full px-3 py-2 border rounded-lg" />
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="block text-sm font-medium text-gray-700 mb-1">Boundary Type</label>
+                        <select value={params.boundaryType}
+                          onChange={e => updateParam('boundaryType', e.target.value)}
+                          className="w-full px-3 py-2 border rounded-lg">
+                          {BOUNDARY_TYPES.map(bt => (
+                            <option key={bt.value} value={bt.value}>{bt.label}</option>
+                          ))}
+                        </select>
+                        <p className="text-xs text-gray-500 mt-1">
+                          {BOUNDARY_TYPES.find(bt => bt.value === params.boundaryType)?.desc}
+                        </p>
+                      </div>
+
+                      <div>
+                        <label className="block text-sm font-medium text-gray-700 mb-1">Heterogeneity (D²%)</label>
+                        <input type="range" value={params.heterogeneityValue} min="0" max="90" step="5"
+                          onChange={e => updateParam('heterogeneityValue', parseFloat(e.target.value))}
+                          className="w-full" />
+                        <div className="flex justify-between text-xs text-gray-500">
+                          <span>0%</span>
+                          <span className="font-bold">{params.heterogeneityValue}%</span>
+                          <span>90%</span>
+                        </div>
+                      </div>
+
+                      {/* Results */}
+                      <div className="bg-blue-50 rounded-lg p-4 mt-4">
+                        <div className="grid grid-cols-2 gap-4">
+                          <div>
+                            <div className="text-sm text-gray-600">RIS</div>
+                            <div className="text-2xl font-bold text-blue-600">{results.ris}</div>
+                          </div>
+                          <div>
+                            <div className="text-sm text-gray-600">HARIS</div>
+                            <div className="text-2xl font-bold text-purple-600">{results.risAdjusted}</div>
+                          </div>
+                        </div>
+                        <div className="mt-3 grid grid-cols-3 gap-2 text-center text-sm">
+                          <div><span className="text-gray-500">Zα:</span> {results.zAlpha.toFixed(2)}</div>
+                          <div><span className="text-gray-500">Zβ:</span> {results.zBeta.toFixed(2)}</div>
+                          <div><span className="text-gray-500">Conv:</span> ±{results.conventionalZ}</div>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Plot */}
+                    <div className="lg:col-span-2">
+                      <TSAPlotSVG params={params} results={results} trials={trials} />
+                    </div>
+                  </div>
+                )}
+
+                {activeTab === 'data' && (
+                  <div className="space-y-4">
+                    <div className="flex justify-between items-center">
+                      <h3 className="font-semibold">Trial Data Points (Z-curve)</h3>
+                      <button onClick={addTrial}
+                        className="px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700">
+                        + Add Trial
+                      </button>
+                    </div>
+                    <table className="w-full">
+                      <thead>
+                        <tr className="bg-gray-100">
+                          <th className="px-4 py-2 text-left">Name</th>
+                          <th className="px-4 py-2 text-left">Patients</th>
+                          <th className="px-4 py-2 text-left">Z-Score</th>
+                          <th className="px-4 py-2"></th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {trials.map((trial, i) => (
+                          <tr key={i} className="border-t">
+                            <td className="px-4 py-2">
+                              <input type="text" value={trial.name || ''}
+                                onChange={e => updateTrial(i, 'name', e.target.value)}
+                                className="w-full px-2 py-1 border rounded" />
+                            </td>
+                            <td className="px-4 py-2">
+                              <input type="number" value={trial.patients}
+                                onChange={e => updateTrial(i, 'patients', e.target.value)}
+                                className="w-full px-2 py-1 border rounded" />
+                            </td>
+                            <td className="px-4 py-2">
+                              <input type="number" value={trial.zScore} step="0.1"
+                                onChange={e => updateTrial(i, 'zScore', e.target.value)}
+                                className="w-full px-2 py-1 border rounded" />
+                            </td>
+                            <td className="px-4 py-2">
+                              <button onClick={() => removeTrial(i)}
+                                className="text-red-500 hover:text-red-700">✕</button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {activeTab === 'compare' && (
+                  <div className="space-y-4">
+                    <h3 className="font-semibold">Boundary Comparison at Different Information Fractions</h3>
+                    <p className="text-sm text-gray-500">Compare Z-values required to cross the boundary at various stages</p>
+                    <table className="w-full">
+                      <thead>
+                        <tr className="bg-gray-100">
+                          <th className="px-4 py-2 text-left">Information Fraction</th>
+                          <th className="px-4 py-2 text-right">O'Brien-Fleming</th>
+                          <th className="px-4 py-2 text-right">Pocock</th>
+                          <th className="px-4 py-2 text-right">Haybittle-Peto</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {[0.10, 0.25, 0.50, 0.75, 0.90, 1.00].map(t => (
+                          <tr key={t} className="border-t">
+                            <td className="px-4 py-2 font-medium">{(t * 100).toFixed(0)}%</td>
+                            <td className="px-4 py-2 text-right font-mono">
+                              {obrienFlemingBoundary(t, results.zAlpha).toFixed(3)}
+                            </td>
+                            <td className="px-4 py-2 text-right font-mono">
+                              {pocockBoundary(t, results.zAlpha).toFixed(3)}
+                            </td>
+                            <td className="px-4 py-2 text-right font-mono">
+                              {haybittlePetoBoundary(t, results.zAlpha).toFixed(3)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                    <div className="mt-4 p-4 bg-yellow-50 rounded-lg">
+                      <h4 className="font-semibold text-yellow-800">Interpretation</h4>
+                      <ul className="text-sm text-yellow-700 mt-2 space-y-1">
+                        <li>• <strong>O'Brien-Fleming</strong>: Requires very high Z (5.33) at 10% IF, making early stopping unlikely</li>
+                        <li>• <strong>Pocock</strong>: Constant boundary (~2.27) allows equal stopping chance at all analyses</li>
+                        <li>• <strong>Haybittle-Peto</strong>: Z=3.0 for all interim, nominal at final (preserves alpha)</li>
+                      </ul>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById('root')).render(<TSAPlotGenerator />);
+  </script>
+</body>
+</html>
